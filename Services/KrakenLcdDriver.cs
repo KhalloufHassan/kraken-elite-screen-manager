@@ -290,11 +290,6 @@ public sealed class KrakenLcdDriver : IDisposable
     // full 640x640 BGR888 frame to the bulk endpoint behind a 20-byte header, with
     // NO per-frame bucket setup/switch — that's how CAM stays smooth without wedging.
 
-    private static readonly byte[] StreamLut1 =
-        new byte[] { 0x72, 0x01, 0x01, 0x00 }.Concat(Enumerable.Repeat((byte)0x3f, 41)).ToArray();
-    private static readonly byte[] StreamLut2 =
-        new byte[] { 0x72, 0x02, 0x01, 0x01 }.Concat(Enumerable.Repeat((byte)0x1f, 41)).ToArray();
-
     /// <summary>
     /// Put the LCD into CAM's live-streaming mode via the one-time HID init handshake
     /// captured from NZXT CAM. Call once, then PushFrameRaw() repeatedly.
@@ -317,7 +312,7 @@ public sealed class KrakenLcdDriver : IDisposable
 
     /// <summary>
     /// Stream one full 640x640 RGB888 frame (1,228,800 bytes) — CAM asset mode 0x09.
-    /// Per-frame: LUTs -> start -> bulk header+data -> end. No bucket setup/switch.
+    /// Per-frame: start -> bulk header+data -> end. No bucket setup/switch.
     /// </summary>
     private const int StreamUrb = 245760; // CAM sends frame data in 245,760-byte bulk transfers
 
@@ -328,17 +323,47 @@ public sealed class KrakenLcdDriver : IDisposable
             throw new ArgumentException($"expected {expected} RGB888 bytes, got {rgb888.Length}");
 
         // ACK each HID command (flow control) so the bulk data never races ahead of "start".
+        // CAM's capture also shows 72 01 / 72 02 between frames: those are the pump / fan
+        // duty curves (liquidctl kraken3), part of CAM's cooling control, not the LCD
+        // stream. Sending them per frame pinned the pump at 63% and fans at 31%.
         Drain();
-        WriteThenRead(StreamLut1);
-        WriteThenRead(StreamLut2);
-        WriteThenRead(0x36, 0x01, 0x00, 0x01, 0x09);                    // start, asset mode 0x09
+        if (!StreamCommand(new byte[] { 0x36, 0x01, 0x00, 0x01, 0x09 })) // start, asset mode 0x09
+            throw new InvalidOperationException("LCD did not ack frame start.");
 
         var lenLe = BitConverter.GetBytes((uint)rgb888.Length);
         var header = BulkMagic.Concat(new byte[] { 0x09, 0x00, 0x00, 0x00 }).Concat(lenLe).ToArray();
         BulkWrite(header);
         BulkWrite(rgb888, StreamUrb);                                   // match CAM's 245,760-byte transfers
 
-        WriteThenRead(0x36, 0x02);                                      // end
+        // The end ack normally takes ~20 ms but CAM's capture shows it up to ~1.1 s.
+        if (!StreamCommand(new byte[] { 0x36, 0x02 }, timeoutMs: 2000)) // end
+            throw new InvalidOperationException("LCD did not ack frame end.");
+    }
+
+    /// <summary>
+    /// Write a streaming command and wait for ITS reply. The device emits an unsolicited
+    /// 0x75 status report about once a second; a plain single read takes that as the ack,
+    /// which shifts every later read by one and lets the bulk frame race ahead of "start"
+    /// — enough to eventually wedge the LCD on a stale frame. Some commands are answered
+    /// with 0xFF + an echo of the command, which still counts as the reply.
+    /// </summary>
+    private bool StreamCommand(byte[] data, int timeoutMs = 150)
+    {
+        Write(data);
+        var saved = _hid!.ReadTimeout;
+        _hid.ReadTimeout = timeoutMs;
+        try
+        {
+            for (int i = 0; i < 24; i++)
+            {
+                var msg = ReadReport();
+                if (msg is null) return false;
+                if (msg[0] == (byte)(data[0] + 1) && msg[1] == data[1]) return true;
+                if (msg[0] == 0xFF && msg[14] == data[0] && msg[15] == data[1]) return true;
+            }
+            return false;
+        }
+        finally { _hid.ReadTimeout = saved; }
     }
 
     // --- bucket helpers (ported from liquidctl) ------------------------------
